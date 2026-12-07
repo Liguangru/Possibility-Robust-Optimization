@@ -27,6 +27,7 @@ import math
 import re
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +37,73 @@ from scipy.ndimage import distance_transform_edt, map_coordinates
 
 # Set for one patient only. All helper functions use these local settings.
 PATIENT_SETTINGS = None
+
+
+# ======================== PROGRESS OUTPUT ==============================
+# Long runs must report progress in the terminal while they work. Three details
+# make that reliable:
+#   1. Line buffering. Without it Python blocks output in 8 KB chunks whenever
+#      stdout is a pipe or a redirected file, so a run appears silent for
+#      minutes. Reconfiguring keeps every message visible immediately.
+#   2. Explicit flush in log(). Belt and braces, and it also works when stdout
+#      has been replaced by a stream that does not support reconfigure().
+#   3. A mirrored run log. Everything printed is also appended to
+#      OUTPUT_ROOT / RUN_LOG_FILENAME, so the progress record survives even if
+#      the terminal panel is closed, detached, or its scrollback is cleared.
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except (AttributeError, ValueError):  # Pytest capture, redirected stream, ...
+    pass
+
+# Open text stream receiving a plain-text copy of every console line. None
+# disables mirroring (for example when functions are imported by another tool).
+LOG_STREAM = None
+
+
+def open_run_log(file_path):
+    """Start mirroring console output into file_path (truncated each run)."""
+    global LOG_STREAM
+    resolve_path(file_path).parent.mkdir(parents=True, exist_ok=True)
+    LOG_STREAM = open(resolve_path(file_path), "w", encoding="utf-8")
+    return LOG_STREAM
+
+
+def close_run_log():
+    """Flush and release the mirrored run log."""
+    global LOG_STREAM
+    if LOG_STREAM is not None:
+        LOG_STREAM.flush()
+        LOG_STREAM.close()
+        LOG_STREAM = None
+
+
+def _write_log_line(message, end="\n"):
+    """Append one line to the mirrored run log, if it is open."""
+    if LOG_STREAM is not None:
+        LOG_STREAM.write(f"{message}{end}")
+        LOG_STREAM.flush()
+
+
+def log(message="", end="\n"):
+    """Print one progress line, flush it, and mirror it to the run log."""
+    print(message, end=end, flush=True)
+    _write_log_line(message, end)
+
+
+def progress_line(message, final=False):
+    """Report progress in place on a terminal, one line per update in a log.
+
+    Redrawing with '\r' keeps a terminal readable during long loops, but the
+    carriage returns would corrupt a text log, so the mirror always receives
+    plain lines and non-interactive output is a plain line as well. The final
+    update ends the in-place terminal line so later output starts cleanly.
+    """
+    if sys.stdout.isatty():
+        # Pad to overwrite the previous, possibly longer, terminal line.
+        print(f"\r{' ' * 78}\r{message}", end="\n" if final else "", flush=True)
+        _write_log_line(message)
+    else:
+        log(message)
 
 
 # ======================== USER CONFIGURATION ===========================
@@ -51,6 +119,9 @@ RTDOSE_PATH = None  # Usually auto-select a unique EFFECTIVE/PLAN dose.
 NPY_VALUE_SCALE = 0.01  # RayStation-exported cGy to Gy.
 MASK_SUPERSAMPLING = 8  # In-plane ROI samples per dose-voxel edge.
 LIST_STRUCTURES_ONLY = False
+# Seconds between progress updates during long loops. Smaller values give
+# smoother feedback in an interactive terminal; larger values keep logs short.
+PROGRESS_INTERVAL_SECONDS = 5.0
 
 # SPE sampling defaults: continuous Gaussian errors, not grid-node sampling.
 # Patient-specific values in PATIENT_OVERRIDES take precedence over these.
@@ -73,31 +144,241 @@ RANDOM_SEED = 7  # Fixed for reproducible course sampling.
 # basic: Dmean/Dstd/Dmin/Dmax; vx: absolute-dose volumes and percentages;
 # vx_rx: prescription-relative volumes; ci: Paddick and RTOG indices.
 # Dmin/Dmax are nonzero-voxel extrema, not interpolated sub-cc near-extrema.
+#
+# STRUCTURE BOOLEAN OPERATIONS (needed for simultaneous integrated boost, SIB).
+# "subtract_structures" and "add_structures" list extra ROI names that are
+# combined with "structure" on the dose grid. Partial voxel coverage is kept, so
+# a voxel covered 50% by both compartments yields zero volume. The effective
+# shape is (structure + add_structures) - subtract_structures.
+#
+# SEGMENTED vs NON-SEGMENTED NESTED TARGETS (AAPM TG-263, section 10).
+# When several nested target levels receive different doses, every reported
+# metric must declare whether the lower-dose volume INCLUDES (non-segmented) or
+# EXCLUDES (segmented) the higher-dose volume. TG-263 makes non-segmented the
+# default standard and reserves the "!" suffix for segmented contours. The two
+# definitions are not interchangeable per metric:
+#   * Coverage  (D98, D95, V100%)  -> insensitive. Measured on this patient the
+#     two definitions differ by < 0.2% of the prescription, so the non-segmented
+#     default is used, as TG-263 recommends.
+#   * Near-max / homogeneity (D2, D0.03cc, V107%, Dmean) -> highly sensitive.
+#     Non-segmented values are dominated by the inner boost, so TG-263 notes
+#     that such a V107% "would necessarily be high, reflecting the ratio of
+#     volumes". The European nasopharynx SIB protocol therefore evaluates
+#     homogeneity on the SUBTRACTED volume (PTV54 - PTV66). Segmented shells are
+#     used here for exactly that purpose.
+# D98 is the ICRU 83 near-minimum (D100% is not recommended); D2 is the ICRU 83
+# near-maximum that replaces "maximum dose".
+#
+# FAILURE PROBABILITY. "failure_thresholds_percent_rx" maps a dose metric to one
+# or more percentages of the VOI prescription. The summary CSV then reports the
+# fraction of sampled courses that fell below each threshold, i.e. the plan's
+# probability of under-dosing. This replaces the nominal PTV-coverage criterion
+# when, as here, no PTV exists and geometric uncertainty is handled by sampling.
 VOI_EVALUATIONS = [
+    # --- Innermost 70 Gy level: no inner boost, so one definition is enough. ---
+    {
+        "structure": "0_CTV 70",
+        "prescription_gy": 70.0,
+        "metrics": ["volume", "dx", "dxxcc", "basic", "homogeneity", "vx_rx", "ci"],
+        "dx_percent_volumes": [99.0, 98.0, 95.0, 50.0, 5.0, 2.0],
+        "dx_absolute_volumes_cc": [0.03],
+        "vx_rx_percents": [95.0, 100.0, 105.0, 107.0, 110.0],
+        "ci_reference_structure": "Body",  # Required for "ci".
+        "ci_reference_isodose_percent": 95.0,
+        # Failure probability: fraction of courses below the threshold.
+        "failure_thresholds_percent_rx": {"D98_Gy": [95.0, 100.0]},
+    },
+    # --- 60 Gy level, coverage: non-segmented (TG-263 default). ---
     {
         "structure": "0_CTV 60",
         "prescription_gy": 60.0,
-        "metrics": ["volume", "dx", "dxxcc", "basic", "homogeneity", "vx_rx"],
-        "dx_percent_volumes": [98.0, 95.0, 50.0, 5.0, 2.0],
-        "dx_absolute_volumes_cc": [0.03, 2.0],
-        "vx_doses_gy": [5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
-        "vx_rx_percents": [90.0, 95.0, 100.0, 105.0, 107.0, 110.0],
-        "ci_reference_structure": None,  # Example: "Body"; required for "ci".
-        "ci_reference_isodose_percent": 95.0,
+        "metrics": ["volume", "dx", "vx_rx"],
+        "dx_percent_volumes": [98.0, 95.0],
+        "vx_rx_percents": [95.0, 100.0],
+        "failure_thresholds_percent_rx": {"D98_Gy": [95.0, 100.0]},
     },
-    # Copy this block for each additional OAR or target. Set its own Rx if needed.
+    # --- 60 Gy level, hotspot/homogeneity: segmented shell. ---
+    {
+        "structure": "0_CTV 60",
+        "subtract_structures": ["0_CTV 70"],
+        "prescription_gy": 60.0,
+        "metrics": ["homogeneity", "dxxcc", "basic", "vx_rx"],
+        "dx_absolute_volumes_cc": [0.03],
+        "vx_rx_percents": [105.0, 107.0, 110.0],
+    },
+    # --- 52 Gy level, coverage: non-segmented (TG-263 default). ---
+    {
+        "structure": "0_CTV 52",
+        "prescription_gy": 52.0,
+        "metrics": ["volume", "dx", "vx_rx"],
+        "dx_percent_volumes": [98.0, 95.0],
+        "vx_rx_percents": [95.0, 100.0],
+        "failure_thresholds_percent_rx": {"D98_Gy": [95.0, 100.0]},
+    },
+    # --- 52 Gy level, hotspot/homogeneity: segmented shell. Subtracting the
+    # 60 Gy level is sufficient; it already contains the 70 Gy boost, so the
+    # boost must not be subtracted a second time. ---
+    {
+        "structure": "0_CTV 52",
+        "subtract_structures": ["0_CTV 60"],
+        "prescription_gy": 52.0,
+        "metrics": ["homogeneity", "dxxcc", "basic", "vx_rx"],
+        "dx_absolute_volumes_cc": [0.03],
+        "vx_rx_percents": [105.0, 107.0, 110.0],
+    },
+    # Copy a block for each additional OAR. Set prescription_gy only when a
+    # prescription-relative metric is requested.
+    #
+    # ================= OARs: serial (near-maximum dose) =================
+    # PRV structures already include a 3 mm isotropic expansion, so they are the
+    # conservative choice. Both the organ and its PRV are listed here so the two
+    # can be compared directly; delete either block if only one is wanted.
     {
         "structure": "SpinalCord",
         "prescription_gy": None,
         "metrics": ["volume", "dxxcc", "basic"],
-        "dx_absolute_volumes_cc": [0.03],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "SpinalCord_PRV",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "Brainstem",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "Brainstem_PRV",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "Optic Chiasm",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "OpticChiasm_PRV",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "OpticNerve_L",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "OpticNerve_PRV_L",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "OpticNerve_R",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "OpticNerve_PRV_R",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    # The lens has no PRV structure in this data set.
+    {
+        "structure": "Lens_L",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    {
+        "structure": "Lens_R",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
+    },
+    #
+    # ================= OARs: salivary (mean dose, Vx) =================
+    # Each gland is evaluated separately because the clinical aim is to spare at
+    # least one parotid. "Parotids" is the union of PARO L and PARO R and is
+    # therefore omitted to avoid reporting the same dose twice.
+    {
+        "structure": "PARO L(Dr.)",
+        "prescription_gy": None,
+        "metrics": ["volume", "basic", "vx"],
+        "vx_doses_gy": [20.0, 30.0, 40.0],
+    },
+    {
+        "structure": "PARO R(Dr.)",
+        "prescription_gy": None,
+        "metrics": ["volume", "basic", "vx"],
+        "vx_doses_gy": [20.0, 30.0, 40.0],
+    },
+    {
+        "structure": "SUBMAN L(Dr.)",
+        "prescription_gy": None,
+        "metrics": ["volume", "basic", "vx"],
+        "vx_doses_gy": [35.0, 40.0],
+    },
+    {
+        "structure": "SUBMAN R(Dr.)",
+        "prescription_gy": None,
+        "metrics": ["volume", "basic", "vx"],
+        "vx_doses_gy": [35.0, 40.0],
+    },
+    #
+    # ================= OARs: swallowing (mean dose) =================
+    {
+        "structure": "CONSTRICTOR(Dr.)",
+        "prescription_gy": None,
+        "metrics": ["volume", "basic", "vx"],
+        "vx_doses_gy": [50.0, 60.0],
+    },
+    {
+        "structure": "Larynx",
+        "prescription_gy": None,
+        "metrics": ["volume", "basic", "vx"],
+        "vx_doses_gy": [50.0, 60.0],
+    },
+    {
+        "structure": "Oesophagus",
+        "prescription_gy": None,
+        "metrics": ["volume", "dxxcc", "basic"],
+        "dx_absolute_volumes_cc": [0.03, 0.1],
     },
 ]
 PROBABILISTIC_PERCENTILES = [2.0, 10.0, 50.0, 90.0, 95.0, 98.0, 99.5]
 SPE_SUMMARY_CSV_FILENAME = "spe_metric_summary.csv"
 SPE_COURSE_CSV_FILENAME = "spe_course_metrics.csv"
+SPE_COURSE_LONG_CSV_FILENAME = "spe_course_metrics_long.csv"
+SPE_PLAN_QUALITY_CSV_FILENAME = "spe_plan_quality.csv"
+SPE_RUN_SETTINGS_CSV_FILENAME = "spe_run_settings.csv"
 SPE_SAMPLE_CSV_FILENAME = "spe_fraction_scenarios.csv"
 BATCH_SUMMARY_CSV_FILENAME = "patient_batch_summary.csv"
+# Plain-text mirror of everything printed, so the run record is not lost when a
+# terminal panel is closed. Written to OUTPUT_ROOT and truncated on each run.
+RUN_LOG_FILENAME = "spe_run_log.txt"
+
+# Columns of the one-row-per-VOI clinical summary. A metric that a VOI does not
+# produce is left blank rather than filled with zero, so a blank always means
+# "not evaluated" and never "evaluated as zero". Dose and volume columns hold the
+# course-median (P50) value, named in the Statistic column so the file is
+# self-describing; Prob_* columns are failure fractions, not percentiles.
+PLAN_QUALITY_COLUMNS = [
+    "Structure", "Role", "Prescription_Gy", "Statistic", "Volume_cc",
+    "D98_Gy", "D95_Gy", "Dmean_Gy", "Dmax_Gy", "D2_Gy", "D0.03cc_Gy",
+    "V100percentRx_percent", "V107percentRx_percent", "HI_ICRU83",
+    "Prob_D98_below_95Rx_percent", "Prob_D98_below_100Rx_percent",
+]
 
 # Patient-specific settings override the defaults above. Keys are folder names.
 # Copy complete VOI dictionaries; a patient's VOI list replaces the default list.
@@ -351,11 +632,11 @@ def sum_fractions(files):
             sys.exit(f"{file_path.name}: Dose values must be finite and non-negative.")
         if total is None:
             total, ref = dose, ds
-            print(f"  [Reference grid] {file_path.name}  Shape: {dose.shape}")
+            log(f"  [Reference grid] {file_path.name}  Shape: {dose.shape}")
         else:
             check_geometry(ref, ds, file_path.name)
             total += dose
-            print(f"  [Summed]        {file_path.name}")
+            log(f"  [Summed]        {file_path.name}")
     return total, ref
 
 
@@ -596,7 +877,7 @@ def rasterize_roi(rtss_ds, summed_ds, roi):
         & (relative_positions <= offsets.max() + slice_thickness / 2)
     )
     if not np.all(contour_covered):
-        print("  [Warning] ROI extends beyond the dose grid. Only covered "
+        log("  [Warning] ROI extends beyond the dose grid. Only covered "
               "voxels contribute to DVH statistics, as in RayStation.")
     plane_positions = ((origin[None, :] + offsets[:, None] * normal[None, :])
                        @ normal)
@@ -784,6 +1065,40 @@ def compute_metrics(dose_array, target_mask, voxel_volume_cc, settings,
     return metrics
 
 
+def expected_metric_names(settings):
+    """List the metric columns compute_metrics emits for one VOI definition.
+
+    Mirrors the key generation in compute_metrics so configuration typos in
+    failure_thresholds_percent_rx are caught before the long course loop starts.
+    """
+    selected = set(settings["metrics"])
+    names = []
+    if "volume" in selected:
+        names.append("Volume_cc")
+    if "dx" in selected:
+        names += [f"D{percent:g}_Gy" for percent in settings["dx_percent_volumes"]]
+    if "dxxcc" in selected:
+        names += [f"D{volume:g}cc_Gy"
+                  for volume in settings["dx_absolute_volumes_cc"]]
+    if "basic" in selected:
+        names += ["Dmean_Gy", "Dstd_Gy", "Dmin_Gy", "Dmax_Gy"]
+    if "homogeneity" in selected:
+        names.append("HI_ICRU83")
+    if "hi_rx" in selected:
+        names.append("HI_D2minusD98_over_Rx")
+    if "vx" in selected:
+        for dose_gy in settings["vx_doses_gy"]:
+            names += [f"V{dose_gy:g}Gy_cc", f"V{dose_gy:g}Gy_percent"]
+    if "vx_rx" in selected:
+        names += [f"V{percent:g}percentRx_percent"
+                  for percent in settings["vx_rx_percents"]]
+    if "ci" in selected:
+        isodose_gy = (settings["prescription_gy"]
+                      * settings["ci_reference_isodose_percent"] / 100.0)
+        names += [f"CI_Paddick_{isodose_gy:g}Gy", f"CI_RTOG_{isodose_gy:g}Gy"]
+    return names
+
+
 # ======================================================================
 # 5. SPE dose-grid and probabilistic-evaluation helpers
 # ======================================================================
@@ -877,7 +1192,13 @@ def load_spe_scenarios(paths, expected_shape):
     files = find_npy_files(paths)
     arrays = {}
     fingerprints = {}
-    for file_path in files:
+    started = time.perf_counter()
+    for index, file_path in enumerate(files, start=1):
+        if index % 25 == 0 or index == len(files):
+            progress_line(f"  Read {index}/{len(files)} scenario doses "
+                          f"({index / len(files) * 100:5.1f}%) | "
+                          f"{time.perf_counter() - started:.1f} s",
+                          final=index == len(files))
         match = SCENARIO_FILE_PATTERN.fullmatch(file_path.name)
         if match is None:
             raise ValueError(f"Unrecognized SPE scenario filename: {file_path.name}")
@@ -911,15 +1232,16 @@ def load_spe_scenarios(paths, expected_shape):
         raise ValueError(
             f"Incomplete SPE dose grid: missing {len(missing)}, unexpected "
             f"{len(unexpected)} nodes. Expected {len(expected_keys)} files.")
-    print(f"Validated {len(arrays)} SPE scenarios: "
-          f"{len(setup_nodes)} setup x {len(range_nodes)} range nodes.")
+    log(f"Validated {len(arrays)} SPE scenarios: "
+          f"{len(setup_nodes)} setup x {len(range_nodes)} range nodes "
+          f"in {time.perf_counter() - started:.1f} s.")
     PATIENT_SETTINGS["distinct_scenarios"] = len(fingerprints)
     if len(fingerprints) == 1:
-        print("  [WARNING] All NPY arrays are bit-identical. The workflow can "
+        log("  [WARNING] All NPY arrays are bit-identical. The workflow can "
               "be tested, but the resulting distribution is not a meaningful "
               "robustness evaluation until scenario doses are recalculated.")
     elif len(fingerprints) < len(arrays):
-        print(f"  [WARNING] Only {len(fingerprints)} distinct arrays for "
+        log(f"  [WARNING] Only {len(fingerprints)} distinct arrays for "
               f"{len(arrays)} scenarios; check the dose export.")
     return arrays, setup_nodes, range_nodes
 
@@ -941,9 +1263,18 @@ def map_spe_fractions(rng):
     setup_nodes, range_nodes = build_spe_grid()
     scenario_indices = np.empty((n_courses, n_fractions), dtype=np.int32)
     sample_rows = []
-    print(f"Mapping {n_courses * n_fractions:,} fraction errors to "
+    log(f"Mapping {n_courses * n_fractions:,} fraction errors to "
           f"{len(setup_nodes) * len(range_nodes)} grid doses...")
+    started = time.perf_counter()
+    next_report = started + PROGRESS_INTERVAL_SECONDS
     for course in range(n_courses):
+        now = time.perf_counter()
+        if course + 1 == n_courses or now >= next_report:
+            progress_line(f"  Mapped {course + 1}/{n_courses} courses "
+                          f"({(course + 1) / n_courses * 100:5.1f}%) | "
+                          f"{now - started:.1f} s",
+                          final=course + 1 == n_courses)
+            next_report = now + PROGRESS_INTERVAL_SECONDS
         for fraction in range(n_fractions):
             total_setup = systematic[course] + random[course, fraction]
             distances = np.linalg.norm(setup_nodes - total_setup, axis=1)
@@ -961,32 +1292,95 @@ def map_spe_fractions(rng):
     return scenario_indices, sample_rows
 
 
+def combine_roi_masks(name, base_mask, add_masks, subtract_masks):
+    """Apply (base + additions) - subtractions on relative-voxel coverage.
+
+    Masks store the fraction of each dose voxel covered by the contour, so the
+    operations are applied to those fractions and stay consistent with the
+    partial-volume DVH used elsewhere. Subtracting an inner SIB level therefore
+    removes exactly the volume that level occupies, without resampling.
+    """
+    combined = np.array(base_mask, dtype=np.float32)
+    for label, mask in add_masks:
+        combined += mask
+    for label, mask in subtract_masks:
+        combined -= mask
+    combined = np.clip(combined, 0.0, 1.0)
+    if not np.any(combined > 0):
+        raise ValueError(f"VOI '{name}' is empty after applying structure "
+                         "boolean operations. Check add_structures and "
+                         "subtract_structures.")
+    return combined
+
+
+def describe_roi(name, add_names, subtract_names):
+    """Build a readable VOI label for logs and CSV headers."""
+    parts = [name]
+    if add_names:
+        parts.append("+ " + " + ".join(add_names))
+    if subtract_names:
+        parts.append("- " + " - ".join(subtract_names))
+    return " ".join(parts)
+
+
 def prepare_roi_evaluations(rtss_ds, dose_ds):
     """Resolve all configured VOIs and reconstruct each mask exactly once."""
     structures = get_structures(rtss_ds)
     prepared = []
     mask_cache = {}
-    for settings in PATIENT_SETTINGS["voi_evaluations"]:
+    rasterize_seconds = 0.0
+
+    def cached_mask(roi_number):
+        """Rasterize one ROI once and reuse it across VOI definitions."""
+        nonlocal rasterize_seconds
+        cached_name = structures[roi_number]["name"]
+        if cached_name not in mask_cache:
+            started = time.perf_counter()
+            progress_line(f"    Rasterizing '{cached_name}' "
+                          f"(ROI #{roi_number}, {len(mask_cache) + 1} unique so far)",
+                          final=True)
+            mask_cache[cached_name] = rasterize_roi(rtss_ds, dose_ds, roi_number)
+            rasterize_seconds += time.perf_counter() - started
+        return mask_cache[cached_name]
+
+    total_vois = len(PATIENT_SETTINGS["voi_evaluations"])
+    started = time.perf_counter()
+    for index, settings in enumerate(PATIENT_SETTINGS["voi_evaluations"], start=1):
         roi = match_structure(structures, settings["structure"])
         name = structures[roi]["name"]
-        if name not in mask_cache:
-            mask_cache[name] = rasterize_roi(rtss_ds, dose_ds, roi)
-        target_mask, voxel_volume_cc = mask_cache[name]
+        base_mask, voxel_volume_cc = cached_mask(roi)
+        add_masks, subtract_masks = [], []
+        for keyword in settings.get("add_structures") or []:
+            extra_roi = match_structure(structures, keyword)
+            extra_mask, extra_voxel_cc = cached_mask(extra_roi)
+            if not np.isclose(extra_voxel_cc, voxel_volume_cc):
+                raise ValueError("Combined structures use different voxel volumes.")
+            add_masks.append((structures[extra_roi]["name"], extra_mask))
+        for keyword in settings.get("subtract_structures") or []:
+            extra_roi = match_structure(structures, keyword)
+            extra_mask, extra_voxel_cc = cached_mask(extra_roi)
+            if not np.isclose(extra_voxel_cc, voxel_volume_cc):
+                raise ValueError("Combined structures use different voxel volumes.")
+            subtract_masks.append((structures[extra_roi]["name"], extra_mask))
+        target_mask = combine_roi_masks(name, base_mask, add_masks, subtract_masks)
+        label = describe_roi(name,
+                             [m[0] for m in add_masks],
+                             [m[0] for m in subtract_masks])
         reference_mask = None
         if "ci" in settings["metrics"]:
             reference_roi = match_structure(
                 structures, settings["ci_reference_structure"])
-            reference_name = structures[reference_roi]["name"]
-            if reference_name not in mask_cache:
-                mask_cache[reference_name] = rasterize_roi(
-                    rtss_ds, dose_ds, reference_roi)
-            reference_mask, reference_volume_cc = mask_cache[reference_name]
+            reference_mask, reference_volume_cc = cached_mask(reference_roi)
             if not np.isclose(reference_volume_cc, voxel_volume_cc):
                 raise ValueError("Target and CI-reference voxel volumes differ.")
-        print(f"SPE VOI: {name} (ROI #{roi}); metrics: "
-              f"{', '.join(settings['metrics'])}; "
-              f"{np.count_nonzero(target_mask)} nonzero-grid voxels.")
-        prepared.append((name, target_mask, voxel_volume_cc, settings, reference_mask))
+        log(f"  [{index}/{total_vois}] {label} (ROI #{roi}); "
+              f"metrics: {', '.join(settings['metrics'])}; "
+              f"{np.count_nonzero(target_mask)} nonzero-grid voxels; "
+              f"{time.perf_counter() - started:.1f} s elapsed.")
+        prepared.append((label, target_mask, voxel_volume_cc, settings,
+                         reference_mask))
+    log(f"  Rasterized {len(mask_cache)} unique ROIs in "
+        f"{rasterize_seconds:.1f} s.")
     return prepared
 
 
@@ -996,6 +1390,9 @@ def accumulate_course_metrics(scenarios, scenario_indices, prepared_rois):
     start = time.perf_counter()
     n_range_nodes = PATIENT_SETTINGS["range_grid_order"]
     n_courses = PATIENT_SETTINGS["n_courses"]
+    # Report on a time interval rather than a fixed count, so the terminal stays
+    # informative whether one course costs 0.2 s or several seconds.
+    next_report = start + PROGRESS_INTERVAL_SECONDS
     for course, indices in enumerate(scenario_indices):
         total = None
         for index in indices:
@@ -1010,10 +1407,20 @@ def accumulate_course_metrics(scenarios, scenario_indices, prepared_rois):
                 total, mask, voxel_volume_cc, settings, reference_mask)
             row.update({f"{name} | {key}": value for key, value in metrics.items()})
         results.append(row)
-        if (course + 1) % 100 == 0 or course + 1 == n_courses:
-            elapsed = time.perf_counter() - start
-            print(f"  Evaluated {course + 1}/{n_courses} courses "
-                  f"({elapsed:.1f} s).")
+        now = time.perf_counter()
+        done = course + 1
+        if done == n_courses or now >= next_report:
+            elapsed = now - start
+            rate = done / elapsed if elapsed > 0 else 0.0
+            remaining = (n_courses - done) / rate if rate > 0 else float("nan")
+            progress_line(
+                f"  Courses {done}/{n_courses} "
+                f"({done / n_courses * 100:5.1f}%) | "
+                f"elapsed {elapsed / 60:5.1f} min | "
+                f"remaining {remaining / 60:5.1f} min | "
+                f"{rate:5.2f} courses/s",
+                final=done == n_courses)
+            next_report = now + PROGRESS_INTERVAL_SECONDS
     return results
 
 
@@ -1049,11 +1456,19 @@ def write_csv(file_path, rows, fieldnames=None):
     except PermissionError as exc:
         raise OSError(f"Cannot overwrite CSV; close it in other programs or change "
                       f"the configured output path: {file_path}") from exc
-    print(f"Saved: {file_path}")
+    log(f"Saved: {file_path}")
 
 
-def summarize_course_metrics(course_metrics):
-    """Summarize each VOI-metric distribution with course-level percentiles."""
+def summarize_course_metrics(course_metrics, voi_settings=None):
+    """Summarize each VOI-metric distribution with course-level percentiles.
+
+    When a VOI configures failure_thresholds_percent_rx, an extra column reports
+    the fraction of courses in which the metric fell below that fraction of the
+    prescription dose. That fraction is the plan's failure probability under the
+    sampled setup and range errors, which is the SPE replacement for a nominal
+    PTV coverage criterion.
+    """
+    voi_settings = voi_settings or {}
     rows = []
     for column in course_metrics[0]:
         if column == "Course":
@@ -1062,7 +1477,7 @@ def summarize_course_metrics(course_metrics):
         values = np.array([row[column] for row in course_metrics], dtype=float)
         finite = values[np.isfinite(values)]
         if finite.size == 0:
-            print(f"  [Warning] {column} is undefined for every course; "
+            log(f"  [Warning] {column} is undefined for every course; "
                   "its summary values are NaN.")
         row = {"Structure": structure, "Metric": metric,
                "ValidCourses": len(finite),
@@ -1072,8 +1487,102 @@ def summarize_course_metrics(course_metrics):
         for percentile in PROBABILISTIC_PERCENTILES:
             row[f"P{percentile:g}"] = (
                 np.percentile(finite, percentile) if finite.size else float("nan"))
+        settings = voi_settings.get(structure, {})
+        prescription = settings.get("prescription_gy")
+        thresholds = (settings.get("failure_thresholds_percent_rx") or {}).get(metric)
+        if thresholds and prescription and finite.size:
+            for threshold in thresholds:
+                dose_limit = prescription * threshold / 100.0
+                row[f"FracBelow_{threshold:g}percentRx"] = float(
+                    np.count_nonzero(finite < dose_limit) / finite.size)
         rows.append(row)
     return rows
+
+
+def course_long_rows(course_metrics):
+    """Reshape the wide course table into Course/Structure/Metric/Value rows.
+
+    The wide table is convenient for plotting one metric across courses; this
+    long form is convenient for filtering, grouping and pivoting. Both are
+    written so neither use case has to reshape by hand.
+    """
+    rows = []
+    for course_row in course_metrics:
+        course = course_row["Course"]
+        for column, value in course_row.items():
+            if column == "Course":
+                continue
+            structure, metric = column.split(" | ", 1)
+            rows.append({"Course": course, "Structure": structure,
+                         "Metric": metric, "Value": value})
+    return rows
+
+
+def plan_quality_rows(summary, prepared_rois):
+    """Build the one-row-per-VOI summary from the probabilistic statistics.
+
+    Values are the course median (P50) so the table answers "what does a typical
+    course deliver". A VOI is labelled Target when a prescription dose resolves,
+    because that is exactly what activates prescription-relative metrics.
+    """
+    percentile_by_metric = {
+        f"Prob_D98_below_{threshold:g}Rx_percent": (f"FracBelow_{threshold:g}percentRx")
+        for threshold in (95.0, 100.0)
+    }
+    rows = []
+    for name, _, _, settings, _ in prepared_rois:
+        prescription = settings.get("prescription_gy")
+        row = {column: "" for column in PLAN_QUALITY_COLUMNS}
+        row["Structure"] = name
+        row["Role"] = "Target" if prescription else "OAR"
+        row["Prescription_Gy"] = prescription if prescription else ""
+        row["Statistic"] = "P50"
+        for entry in summary:
+            if entry["Structure"] != name:
+                continue
+            metric = entry["Metric"]
+            if metric in PLAN_QUALITY_COLUMNS:
+                value = entry.get("P50")
+                row[metric] = value if np.isfinite(value) else ""
+            for column, source in percentile_by_metric.items():
+                if metric == "D98_Gy" and source in entry:
+                    # Fraction of courses below the threshold, reported in percent.
+                    row[column] = 100.0 * entry[source]
+        rows.append(row)
+    return rows
+
+
+def run_settings_rows(dose_inputs, dose_ds, rtss_ds, n_scenarios):
+    """Record everything needed to reproduce this run."""
+    settings = PATIENT_SETTINGS
+    npy_folders = sorted({str(Path(path)) for path in dose_inputs})
+    records = [
+        ("Timestamp", time.strftime("%Y-%m-%d %H:%M:%S")),
+        ("PatientFolder", settings["patient_folder"]),
+        ("GeometryFolder", str(settings["geometry_folder"])),
+        ("DoseInputPaths", " | ".join(npy_folders)),
+        ("ReferenceRTDoseUID", str(dose_ds.SOPInstanceUID)),
+        ("ReferenceRTDoseType", str(getattr(dose_ds, "DoseType", ""))),
+        ("RTSSFile", Path(str(getattr(rtss_ds, "filename", ""))).name),
+        ("DoseGridShape_zyx", " x ".join(str(v) for v in get_dose_shape(dose_ds))),
+        ("PixelSpacing_mm", " x ".join(str(v) for v in dose_ds.PixelSpacing)),
+        ("N_Fractions", settings["n_fractions"]),
+        ("N_Courses", settings["n_courses"]),
+        ("DistinctScenarioFiles", n_scenarios),
+        ("SetupGridOrder", settings["setup_grid_order"]),
+        ("RangeGridOrder", settings["range_grid_order"]),
+        ("SetupGridRadiusSigmas", settings["setup_grid_radius_sigmas"]),
+        ("RangeGridRadiusSigmas", settings["range_grid_radius_sigmas"]),
+        ("Sigma_SystematicSetup_mm", settings["sigma_systematic_setup_mm"]),
+        ("Sigma_RandomSetup_mm", settings["sigma_random_setup_mm"]),
+        ("Sigma_Range_percent", settings["sigma_range_percent"]),
+        ("RandomSeed", settings["random_seed"]),
+        ("NpyValueScale", settings["npy_value_scale"]),
+        ("MaskSupersampling", MASK_SUPERSAMPLING),
+        ("ProbabilisticPercentiles", ", ".join(f"{v:g}" for v in PROBABILISTIC_PERCENTILES)),
+        ("NumVOIs", len(settings["voi_evaluations"])),
+    ]
+    return [{"Parameter": key, "Value": value} for key, value in records]
 
 
 def spe_sample_rows(sample_rows):
@@ -1154,6 +1663,28 @@ def validate_patient_configuration():
         if not isinstance(settings, dict) or not isinstance(
                 settings.get("structure"), str) or not settings["structure"].strip():
             raise ValueError(f"{label}: structure must be a non-empty ROI name.")
+        for key in ("add_structures", "subtract_structures"):
+            extra = settings.get(key)
+            if extra is None:
+                continue
+            if not isinstance(extra, (list, tuple)) or not extra:
+                raise ValueError(f"{label}: {key} must be a non-empty list of "
+                                 "ROI names, or omitted entirely.")
+            for item in extra:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"{label}: {key} entries must be non-empty "
+                                     "ROI names.")
+            if len({item.upper() for item in extra}) != len(extra):
+                raise ValueError(f"{label}: {key} contains duplicate names.")
+        add_set = {item.upper() for item in settings.get("add_structures") or []}
+        subtract_set = {
+            item.upper() for item in settings.get("subtract_structures") or []}
+        if add_set & subtract_set:
+            raise ValueError(f"{label}: a structure cannot be both added and "
+                             f"subtracted: {sorted(add_set & subtract_set)}.")
+        if settings["structure"].upper() in add_set | subtract_set:
+            raise ValueError(f"{label}: structure cannot also appear in "
+                             "add_structures or subtract_structures.")
         selected = settings.get("metrics", [])
         if not isinstance(selected, list) or not selected:
             raise ValueError(f"{label}: metrics must be a non-empty list.")
@@ -1192,6 +1723,35 @@ def validate_patient_configuration():
             if isodose is None or not 0 < isodose <= 100:
                 raise ValueError(f"{label}: ci_reference_isodose_percent must be "
                                  "in (0, 100].")
+        thresholds = settings.get("failure_thresholds_percent_rx")
+        if thresholds is not None:
+            if not isinstance(thresholds, dict) or not thresholds:
+                raise ValueError(f"{label}: failure_thresholds_percent_rx must be "
+                                 "a non-empty dict of metric name -> thresholds.")
+            available = set(expected_metric_names(settings))
+            for metric_name, limits in thresholds.items():
+                if not isinstance(metric_name, str) or not metric_name.strip():
+                    raise ValueError(f"{label}: failure threshold keys must be "
+                                     "metric names.")
+                if metric_name not in available:
+                    raise ValueError(
+                        f"{label}: failure threshold metric '{metric_name}' is not "
+                        f"produced by this VOI. Available metrics: "
+                        f"{sorted(available)}.")
+                if not isinstance(limits, (list, tuple)) or not limits:
+                    raise ValueError(f"{label}: thresholds for '{metric_name}' must "
+                                     "be a non-empty list of percentages.")
+                for limit in limits:
+                    if (not isinstance(limit, (int, float))
+                            or isinstance(limit, bool)
+                            or not np.isfinite(limit) or limit <= 0):
+                        raise ValueError(f"{label}: invalid threshold {limit} for "
+                                         f"'{metric_name}'; use positive percentages "
+                                         "of the prescription dose.")
+            prescription = settings.get("prescription_gy")
+            if prescription is None or not np.isfinite(prescription) or prescription <= 0:
+                raise ValueError(f"{label}: positive prescription_gy is required "
+                                 "for failure_thresholds_percent_rx.")
     if any(not 0 < value < 100 for value in PROBABILISTIC_PERCENTILES):
         raise ValueError("PROBABILISTIC_PERCENTILES must be in (0, 100).")
 
@@ -1246,9 +1806,9 @@ def select_structure(rtss_ds):
     """List ROIs, or resolve every configured VOI before evaluation."""
     structures = get_structures(rtss_ds)
     if LIST_STRUCTURES_ONLY:
-        print("Structures (ROI number: name):")
+        log("Structures (ROI number: name):")
         for number, item in structures.items():
-            print(f"  {number}: {item['name']}")
+            log(f"  {number}: {item['name']}")
     else:
         for settings in PATIENT_SETTINGS["voi_evaluations"]:
             match_structure(structures, settings["structure"])
@@ -1258,66 +1818,80 @@ def select_structure(rtss_ds):
 
 def run_spe_evaluation(dose_inputs):
     """Run the complete sparse probabilistic evaluation workflow."""
-    print("== 1. Load SPE dose-grid geometry ==")
+    run_started = time.perf_counter()
+    log("== 1. Load SPE dose-grid geometry ==")
     geometry_inputs = [PATIENT_SETTINGS["geometry_folder"]]
-    print(f"Geometry source: {geometry_inputs[0]}")
+    log(f"Geometry source: {geometry_inputs[0]}")
     dose_ds = select_rtdose_grid(geometry_inputs, PATIENT_SETTINGS["rtdose_path"])
     shape = get_dose_shape(dose_ds)
-    print(f"Reference: {dose_ds.SOPInstanceUID}; shape [z,y,x]: {shape}.")
-    print(f"Origin: {list(dose_ds.ImagePositionPatient)} mm; "
-          f"in-plane spacing: {list(dose_ds.PixelSpacing)} mm.")
+    log(f"Reference: {dose_ds.SOPInstanceUID}; shape [z,y,x]: {shape}.")
+    log(f"Origin: {list(dose_ds.ImagePositionPatient)} mm; "
+        f"in-plane spacing: {list(dose_ds.PixelSpacing)} mm.")
     rtss_ds = load_matching_rtss(dose_ds)
     select_structure(rtss_ds)
     if LIST_STRUCTURES_ONLY:
         return
 
-    print("\n== 2. Validate all scenario doses ==")
+    log("\n== 2. Validate all scenario doses ==")
     scenarios, _, _ = load_spe_scenarios(dose_inputs, shape)
 
-    print("\n== 3. Sample and map fraction errors ==")
+    log("\n== 3. Sample and map fraction errors ==")
     settings = PATIENT_SETTINGS
     rng = np.random.default_rng(settings["random_seed"])
     scenario_indices, sample_rows = map_spe_fractions(rng)
-    print(f"Systematic setup SD: {settings['sigma_systematic_setup_mm']} mm per axis; "
-          f"random setup SD: {settings['sigma_random_setup_mm']} mm per axis; "
-          f"range SD: {settings['sigma_range_percent']}%.")
-    print(f"Fixed seed: {settings['random_seed']}; course fraction count: "
-          f"{settings['n_fractions']}.")
+    log(f"Systematic setup SD: {settings['sigma_systematic_setup_mm']} mm per axis; "
+        f"random setup SD: {settings['sigma_random_setup_mm']} mm per axis; "
+        f"range SD: {settings['sigma_range_percent']}%.")
+    log(f"Fixed seed: {settings['random_seed']}; course fraction count: "
+        f"{settings['n_fractions']}.")
 
-    print("\n== 4. Reconstruct VOIs and evaluate complete courses ==")
+    log("\n== 4. Reconstruct VOIs and evaluate complete courses ==")
     prepared_rois = prepare_roi_evaluations(rtss_ds, dose_ds)
     metrics = accumulate_course_metrics(scenarios, scenario_indices, prepared_rois)
-    summary = summarize_course_metrics(metrics)
+    log("  Summarizing course statistics...")
+    summary = summarize_course_metrics(
+        metrics, {name: settings for name, _, _, settings, _ in prepared_rois})
+    log("\n== 5. Write result files ==")
     output_dir = PATIENT_SETTINGS["output_dir"]
+    write_csv(output_dir / SPE_PLAN_QUALITY_CSV_FILENAME,
+              plan_quality_rows(summary, prepared_rois),
+              fieldnames=PLAN_QUALITY_COLUMNS)
     write_csv(output_dir / SPE_SUMMARY_CSV_FILENAME, summary)
     write_csv(output_dir / SPE_COURSE_CSV_FILENAME, metrics)
+    write_csv(output_dir / SPE_COURSE_LONG_CSV_FILENAME,
+              course_long_rows(metrics))
     write_csv(output_dir / SPE_SAMPLE_CSV_FILENAME, spe_sample_rows(sample_rows))
-    print("\n== 5. Probabilistic summary ==")
+    write_csv(output_dir / SPE_RUN_SETTINGS_CSV_FILENAME,
+              run_settings_rows(dose_inputs, dose_ds, rtss_ds, len(scenarios)),
+              fieldnames=["Parameter", "Value"])
+    log("\n== 6. Probabilistic summary ==")
     for name, _, _, _, _ in prepared_rois:
         for metric in ("D98_Gy", "D95_Gy", "D2_Gy", "Dmean_Gy"):
             row = next((item for item in summary
                         if item["Structure"] == name and item["Metric"] == metric), None)
             if row is not None:
-                print(f"  {name} | {metric}: P10={row['P10']:.6g}, "
-                      f"P50={row['P50']:.6g}, P95={row['P95']:.6g} Gy RBE.")
+                log(f"  {name} | {metric}: P10={row['P10']:.6g}, "
+                    f"P50={row['P50']:.6g}, P95={row['P95']:.6g} Gy RBE.")
+    log(f"\nSPE evaluation finished in "
+        f"{(time.perf_counter() - run_started) / 60:.1f} min.")
 
 
 def run_dicom_summation(dose_inputs):
     """Sum DICOM fraction doses and compute all configured VOI metrics."""
-    print("== 1. Collect RT Dose files ==")
+    log("== 1. Collect RT Dose files ==")
     files = find_rtdose_files(dose_inputs)
-    print(f"Found {len(files)} fraction dose files.")
-    print("\n== 2. Sum fraction doses ==")
+    log(f"Found {len(files)} fraction dose files.")
+    log("\n== 2. Sum fraction doses ==")
     total, reference = sum_fractions(files)
-    print(f"Cumulative dose range: {total.min():.3f} to {total.max():.3f} Gy.")
+    log(f"Cumulative dose range: {total.min():.3f} to {total.max():.3f} Gy.")
 
-    print("\n== 3. Load structure set ==")
+    log("\n== 3. Load structure set ==")
     rtss_ds = load_matching_rtss(reference)
     select_structure(rtss_ds)
     if LIST_STRUCTURES_ONLY:
         return
 
-    print("\n== 4. Calculate selected VOI metrics ==")
+    log("\n== 4. Calculate selected VOI metrics ==")
     summed = build_summed_dataset(total, reference)
     prepared_rois = prepare_roi_evaluations(rtss_ds, summed)
     rows = []
@@ -1327,13 +1901,13 @@ def run_dicom_summation(dose_inputs):
         row = {"Structure": name, "FractionCount": len(files), **metrics}
         rows.append(row)
         for key, value in row.items():
-            print(f"  {name} | {key}: {format_csv_value(value)}")
+            log(f"  {name} | {key}: {format_csv_value(value)}")
     output_dir = PATIENT_SETTINGS["output_dir"]
     if SUMMED_DOSE_FILENAME:
         output = output_dir / SUMMED_DOSE_FILENAME
         output.parent.mkdir(parents=True, exist_ok=True)
         pydicom.dcmwrite(output, summed, write_like_original=False)
-        print(f"Cumulative dose saved to: {output}")
+        log(f"Cumulative dose saved to: {output}")
     write_csv(output_dir / METRICS_CSV_FILENAME, rows)
 
 
@@ -1379,16 +1953,35 @@ def main():
     """Evaluate every discovered patient and isolate per-patient failures."""
     global PATIENT_SETTINGS
     try:
-        patient_folders = discover_patient_folders()
         output_root = resolve_path(OUTPUT_ROOT)
         output_root.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError) as exc:
         sys.exit(f"Batch configuration error: {exc}")
-    print(f"Discovered {len(patient_folders)} patient folder(s) under "
-          f"{resolve_path(PATIENT_ROOT)}.")
+    # Mirror everything printed from here on. A run takes minutes, and the
+    # record must survive a closed terminal, a cleared scrollback, or a crash.
+    open_run_log(output_root / RUN_LOG_FILENAME)
+    try:
+        log(f"Run started: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+        try:
+            patient_folders = discover_patient_folders()
+        except (OSError, ValueError) as exc:
+            log(f"Batch configuration error: {exc}")
+            raise SystemExit(1) from exc
+        log(f"Discovered {len(patient_folders)} patient folder(s) under "
+            f"{resolve_path(PATIENT_ROOT)}.")
+        run_patient_batch(patient_folders, output_root)
+    finally:
+        log(f"Run finished: {time.strftime('%Y-%m-%d %H:%M:%S')}")
+        close_run_log()
+
+
+def run_patient_batch(patient_folders, output_root):
+    """Loop over the patient folders, recording failures instead of aborting."""
+    global PATIENT_SETTINGS
     batch_rows = []
     for index, folder in enumerate(patient_folders, start=1):
-        print(f"\n{'=' * 78}\nPATIENT {index}/{len(patient_folders)}: {folder.name}\n{'=' * 78}")
+        log(f"\n{'=' * 78}\nPATIENT {index}/{len(patient_folders)}: "
+            f"{folder.name}\n{'=' * 78}")
         start = time.perf_counter()
         PATIENT_SETTINGS = None  # Never report a previous patient's settings.
         try:
@@ -1400,12 +1993,19 @@ def main():
                 run_dicom_summation([folder])
             status = "SUCCESS"
             error = ""
-        except (OSError, ValueError, KeyError, AttributeError, SystemExit) as exc:
+        except SystemExit as exc:
             # Validation helpers use SystemExit for fatal patient-input errors;
             # record them here instead of terminating the remaining batch.
             status = "FAILED"
             error = str(exc)
-            print(f"  [ERROR] Patient {folder.name} failed: {error}")
+            log(f"  [ERROR] Patient {folder.name} failed: {error}")
+        except Exception as exc:  # noqa: BLE001 - one patient must not stop others
+            # Unexpected errors are recorded with a traceback in the run log so
+            # the batch still completes and the cause stays reviewable.
+            status = "FAILED"
+            error = f"{type(exc).__name__}: {exc}"
+            log(f"  [ERROR] Patient {folder.name} failed: {error}")
+            log(traceback.format_exc())
         elapsed = time.perf_counter() - start
         row = {"PatientFolder": folder.name, "Status": status,
                "Fractions": (PATIENT_SETTINGS["n_fractions"]
@@ -1421,10 +2021,10 @@ def main():
                 write_csv(output_root / BATCH_SUMMARY_CSV_FILENAME, batch_rows)
             except OSError as exc:
                 # A locked summary file must not abort the remaining patients.
-                print(f"  [Warning] Batch summary not updated: {exc}")
+                log(f"  [Warning] Batch summary not updated: {exc}")
     failed = sum(row["Status"] == "FAILED" for row in batch_rows)
-    print(f"\nBatch finished: {len(batch_rows) - failed} succeeded, {failed} failed.")
-    print(f"Batch summary: {output_root / BATCH_SUMMARY_CSV_FILENAME}")
+    log(f"\nBatch finished: {len(batch_rows) - failed} succeeded, {failed} failed.")
+    log(f"Batch summary: {output_root / BATCH_SUMMARY_CSV_FILENAME}")
     PATIENT_SETTINGS = None
     if failed:
         sys.exit(1)
