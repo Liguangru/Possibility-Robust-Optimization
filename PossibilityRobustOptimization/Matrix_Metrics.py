@@ -40,10 +40,11 @@ PATIENT_SETTINGS = None
 
 # ======================== USER CONFIGURATION ===========================
 # Patient discovery. Every immediate subfolder is evaluated independently.
-# Put the patient's NPY, RTSTRUCT, and one plan RTDOSE directly in that folder;
-# nested CT subfolders are ignored. Select only specific patients if needed.
+# Each patient folder needs its 231 NPY scenario doses. RTSTRUCT/RTDOSE may live
+# in that same folder or in another one set via "geometry_folder" below; nested
+# CT subfolders are ignored because CT pixels are not used by the SPE workflow.
 PATIENT_ROOT = Path("DoseMatrix")
-PATIENT_FOLDERS = None  # Example: ["Anonymized_RT260745", "Anonymized_RT260746"].
+PATIENT_FOLDERS = ["Anonymized_RT260745_27Nov26"]  # None evaluates every subfolder.
 OUTPUT_ROOT = Path("output")  # Results are written to OUTPUT_ROOT / patient name.
 RTSS_PATH = None  # Usually auto-detect; optionally set per patient below.
 RTDOSE_PATH = None  # Usually auto-select a unique EFFECTIVE/PLAN dose.
@@ -101,8 +102,12 @@ BATCH_SUMMARY_CSV_FILENAME = "patient_batch_summary.csv"
 # Patient-specific settings override the defaults above. Keys are folder names.
 # Copy complete VOI dictionaries; a patient's VOI list replaces the default list.
 # "npy_value_scale" is the multiplier to Gy: 0.01 for cGy and 1.0 for Gy.
+# "geometry_folder" is needed when NPY files are exported without RTSTRUCT/RTDOSE.
 PATIENT_OVERRIDES = {
-    "Anonymized_RT260745": {"n_fractions": 30},
+    "Anonymized_RT260745_27Nov26": {
+        "n_fractions": 30,
+        "geometry_folder": "DoseMatrix/Anonymized_RT260745",
+    },
     # "Anonymized_RT260746": {
     #     "n_fractions": 25,
     #     "npy_value_scale": 0.01,
@@ -175,38 +180,6 @@ def load_npy_dose(file_path, value_scale=None):
         sys.exit(f"{file_path.name}: Dose values must be non-negative.")
     return dose.astype(np.float64) * value_scale
 
-
-def sum_npy_fractions(paths, value_scale=NPY_VALUE_SCALE):
-    """Sum NumPy fraction doses in Gy without changing their axis order."""
-    total = None
-    expected_shape = None
-    for file_path in paths:
-        file_path = Path(file_path)
-        dose = load_npy_dose(file_path, value_scale)
-        if total is None:
-            total, expected_shape = dose, dose.shape
-            print(f"  [Reference array] {file_path.name}  Shape: {dose.shape}")
-        elif dose.shape != expected_shape:
-            sys.exit(f"{file_path.name}: Dose shape {dose.shape} does not match "
-                     f"the reference shape {expected_shape}.")
-        else:
-            total += dose
-            print(f"  [Summed]           {file_path.name}")
-        print(f"    Dose range: {dose.min():.6g} to {dose.max():.6g} Gy")
-    return total
-
-
-def print_dose_summary(dose_array):
-    """Report basic numerical properties of an exported dose matrix."""
-    nonzero_doses = dose_array[dose_array != 0]
-    print(f"  Array shape: {dose_array.shape}")
-    print(f"  Array dtype: {dose_array.dtype}")
-    print(f"  Minimum dose: {dose_array.min():.6g} Gy")
-    print(f"  Maximum dose: {dose_array.max():.6g} Gy")
-    print(f"  Mean dose (entire matrix): {dose_array.mean():.6g} Gy")
-    print("  Median non-zero dose: "
-          f"{np.median(nonzero_doses):.6g} Gy" if nonzero_doses.size
-          else "  Median non-zero dose: undefined (all voxels are zero)")
 
 
 # ======================================================================
@@ -940,6 +913,7 @@ def load_spe_scenarios(paths, expected_shape):
             f"{len(unexpected)} nodes. Expected {len(expected_keys)} files.")
     print(f"Validated {len(arrays)} SPE scenarios: "
           f"{len(setup_nodes)} setup x {len(range_nodes)} range nodes.")
+    PATIENT_SETTINGS["distinct_scenarios"] = len(fingerprints)
     if len(fingerprints) == 1:
         print("  [WARNING] All NPY arrays are bit-identical. The workflow can "
               "be tested, but the resulting distribution is not a meaningful "
@@ -1226,14 +1200,14 @@ def load_matching_rtss(dose_ds):
     """Load the configured or unique RTSS and check patient registration."""
     rtss_path = PATIENT_SETTINGS["rtss_path"]
     if rtss_path is None:
-        case_folder = PATIENT_SETTINGS["case_folder"]
-        candidates = sorted(case_folder.glob("RS*.dcm"))
+        geometry_folder = PATIENT_SETTINGS["geometry_folder"]
+        candidates = sorted(geometry_folder.glob("RS*.dcm"))
         if len(candidates) > 1:
             # Prefer the RTSS referenced by the RT Plan linked to the RT Dose.
             plan_uid = next((item.ReferencedSOPInstanceUID
                              for item in dose_ds.get("ReferencedRTPlanSequence", [])), None)
             referenced_rtss_uids = set()
-            for plan_path in case_folder.glob("RP*.dcm"):
+            for plan_path in geometry_folder.glob("RP*.dcm"):
                 plan_ds = pydicom.dcmread(plan_path, stop_before_pixels=True)
                 if plan_ds.SOPInstanceUID == plan_uid:
                     referenced_rtss_uids.update(
@@ -1285,7 +1259,9 @@ def select_structure(rtss_ds):
 def run_spe_evaluation(dose_inputs):
     """Run the complete sparse probabilistic evaluation workflow."""
     print("== 1. Load SPE dose-grid geometry ==")
-    dose_ds = select_rtdose_grid(dose_inputs, PATIENT_SETTINGS["rtdose_path"])
+    geometry_inputs = [PATIENT_SETTINGS["geometry_folder"]]
+    print(f"Geometry source: {geometry_inputs[0]}")
+    dose_ds = select_rtdose_grid(geometry_inputs, PATIENT_SETTINGS["rtdose_path"])
     shape = get_dose_shape(dose_ds)
     print(f"Reference: {dose_ds.SOPInstanceUID}; shape [z,y,x]: {shape}.")
     print(f"Origin: {list(dose_ds.ImagePositionPatient)} mm; "
@@ -1365,7 +1341,7 @@ def create_patient_settings(patient_folder):
     """Combine common defaults with one patient's independent overrides."""
     overrides = PATIENT_OVERRIDES.get(patient_folder.name, {})
     defaults = {
-        "case_folder": patient_folder,
+        "geometry_folder": patient_folder,
         "patient_folder": patient_folder.name,
         "output_dir": resolve_path(OUTPUT_ROOT) / patient_folder.name,
         "rtss_path": RTSS_PATH,
@@ -1382,6 +1358,7 @@ def create_patient_settings(patient_folder):
         "range_grid_radius_sigmas": RANGE_GRID_RADIUS_SIGMAS,
         "random_seed": RANDOM_SEED,
         "voi_evaluations": VOI_EVALUATIONS,
+        "distinct_scenarios": "",
     }
     allowed = set(defaults)
     unknown = set(overrides) - allowed
@@ -1389,6 +1366,12 @@ def create_patient_settings(patient_folder):
         raise ValueError(f"{patient_folder.name}: unknown overrides {sorted(unknown)}.")
     settings = {**defaults, **overrides}
     settings["voi_evaluations"] = copy.deepcopy(settings["voi_evaluations"])
+    geometry_folder = Path(settings["geometry_folder"])
+    settings["geometry_folder"] = (geometry_folder if geometry_folder.is_absolute()
+                                   else resolve_path(geometry_folder))
+    if not Path(settings["geometry_folder"]).is_dir():
+        raise ValueError(f"{patient_folder.name}: geometry folder not found: "
+                         f"{settings['geometry_folder']}")
     return settings
 
 
@@ -1407,6 +1390,7 @@ def main():
     for index, folder in enumerate(patient_folders, start=1):
         print(f"\n{'=' * 78}\nPATIENT {index}/{len(patient_folders)}: {folder.name}\n{'=' * 78}")
         start = time.perf_counter()
+        PATIENT_SETTINGS = None  # Never report a previous patient's settings.
         try:
             PATIENT_SETTINGS = create_patient_settings(folder)
             validate_patient_configuration()
@@ -1428,10 +1412,16 @@ def main():
                              if PATIENT_SETTINGS is not None else ""),
                "Courses": (PATIENT_SETTINGS["n_courses"]
                            if PATIENT_SETTINGS is not None else ""),
+               "DistinctScenarios": (PATIENT_SETTINGS["distinct_scenarios"]
+                                     if PATIENT_SETTINGS is not None else ""),
                "ElapsedSeconds": elapsed, "Error": error}
         batch_rows.append(row)
         if not LIST_STRUCTURES_ONLY:
-            write_csv(output_root / BATCH_SUMMARY_CSV_FILENAME, batch_rows)
+            try:
+                write_csv(output_root / BATCH_SUMMARY_CSV_FILENAME, batch_rows)
+            except OSError as exc:
+                # A locked summary file must not abort the remaining patients.
+                print(f"  [Warning] Batch summary not updated: {exc}")
     failed = sum(row["Status"] == "FAILED" for row in batch_rows)
     print(f"\nBatch finished: {len(batch_rows) - failed} succeeded, {failed} failed.")
     print(f"Batch summary: {output_root / BATCH_SUMMARY_CSV_FILENAME}")
